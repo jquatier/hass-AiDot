@@ -1,13 +1,16 @@
 """Support for Aidot lights."""
 
-from typing import Any
+import ctypes
+from typing import Any, override
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
     ATTR_RGBW_COLOR,
     ColorMode,
     LightEntity,
+    LightEntityFeature,
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
@@ -59,6 +62,13 @@ class AidotLight(CoordinatorEntity[AidotDeviceUpdateCoordinator], LightEntity):
             name=coordinator.device_client.info.name,
             hw_version=coordinator.device_client.info.hw_version,
         )
+        self._effect_codes = getattr(coordinator.device_client.info, "effects", {})
+        self._effect_names = {code: name for name, code in self._effect_codes.items()}
+        self._preset_names = getattr(coordinator.device_client.info, "preset_names", [])
+        effects = list(dict.fromkeys([*self._effect_codes, *self._preset_names]))
+        if effects:
+            self._attr_effect_list = effects
+            self._attr_supported_features = LightEntityFeature.EFFECT
         if coordinator.device_client.info.enable_rgbw:
             self._attr_color_mode = ColorMode.RGBW
             self._attr_supported_color_modes = {ColorMode.RGBW, ColorMode.COLOR_TEMP}
@@ -76,44 +86,74 @@ class AidotLight(CoordinatorEntity[AidotDeviceUpdateCoordinator], LightEntity):
         self._attr_brightness = self.coordinator.data.dimming
         self._attr_color_temp_kelvin = self.coordinator.data.cct
         self._attr_rgbw_color = self.coordinator.data.rgbw
+        self._attr_effect = self._effect_names.get(
+            getattr(self.coordinator.data, "effect_mode", None)
+        ) or getattr(self.coordinator.data, "effect", None) or None
+        active_mode = getattr(self.coordinator.data, "active_color_mode", None)
+        if active_mode in self._attr_supported_color_modes:
+            self._attr_color_mode = ColorMode(active_mode)
 
     @property
+    @override
     def available(self) -> bool:
         """Return if entity is available."""
         return super().available and self.coordinator.data.online
 
     @callback
+    @override
     def _handle_coordinator_update(self) -> None:
         """Update."""
         self._update_status()
         super()._handle_coordinator_update()
 
+    @override
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the light on, applying brightness, color temperature, RGBW, or plain on."""
+        """Batch light attributes, then delegate Wi-Fi presets to the library."""
+        attributes: dict[str, int] = {"OnOff": 1}
+        if ATTR_COLOR_TEMP_KELVIN in kwargs:
+            attributes["CCT"] = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+        if ATTR_RGBW_COLOR in kwargs:
+            rgbw = tuple(max(0, min(255, round(c))) for c in kwargs[ATTR_RGBW_COLOR])
+            packed = (rgbw[0] << 24) | (rgbw[1] << 16) | (rgbw[2] << 8) | rgbw[3]
+            attributes["RGBW"] = ctypes.c_int32(packed).value
+        preset = kwargs.get(ATTR_EFFECT)
+        if preset not in self._preset_names:
+            preset = None
+        if ATTR_EFFECT in kwargs and preset is None:
+            attributes["EffectMode"] = self._effect_codes[kwargs[ATTR_EFFECT]]
         if ATTR_BRIGHTNESS in kwargs:
-            brightness = kwargs.get(ATTR_BRIGHTNESS, 255)
-            await self.coordinator.device_client.async_set_brightness(brightness)
-            self.coordinator.data.dimming = brightness
-            self._attr_brightness = brightness
-        elif ATTR_COLOR_TEMP_KELVIN in kwargs:
-            color_temp_kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
-            await self.coordinator.device_client.async_set_cct(color_temp_kelvin)
-            self.coordinator.data.cct = color_temp_kelvin
-            self._attr_color_temp_kelvin = color_temp_kelvin
-            self._attr_color_mode = ColorMode.COLOR_TEMP
-        elif ATTR_RGBW_COLOR in kwargs:
-            rgbw_color = kwargs.get(ATTR_RGBW_COLOR)
-            await self.coordinator.device_client.async_set_rgbw(rgbw_color)
-            self.coordinator.data.rgbw = rgbw_color
-            self._attr_rgbw_color = rgbw_color
-            self._attr_color_mode = ColorMode.RGBW
-        else:
-            await self.coordinator.device_client.async_turn_on()
+            attributes["Dimming"] = int(kwargs[ATTR_BRIGHTNESS] * 100 / 255)
 
-        self.coordinator.data.on = True
-        self._attr_is_on = True
+        # Both the Wi-Fi library and BLE adapter accept a complete attribute map.
+        # Do not send cached colour alongside brightness-only or plain-on calls.
+        await self.coordinator.device_client.send_dev_attr(attributes)
+        if preset is not None:
+            # Wi-Fi presets use the upstream cloud primitive API, not a numeric
+            # BLE EffectMode. Keep that path intact when applying brightness.
+            await self.coordinator.device_client.async_set_effect(preset)
+        status = self.coordinator.data
+        status.on = True
+        if "CCT" in attributes:
+            status.cct = attributes["CCT"]
+            status.active_color_mode = ColorMode.COLOR_TEMP
+        if "RGBW" in attributes:
+            status.rgbw = rgbw
+            status.active_color_mode = ColorMode.RGBW
+        if "Dimming" in attributes:
+            status.dimming = int(attributes["Dimming"] * 255 / 100)
+        if ATTR_EFFECT not in kwargs and ("CCT" in attributes or "RGBW" in attributes):
+            if hasattr(status, "effect"):
+                status.effect = ""
+            if hasattr(status, "effect_mode"):
+                status.effect_mode = None
+        if "EffectMode" in attributes:
+            status.effect_mode = attributes["EffectMode"]
+        if preset is not None:
+            status.effect = preset
+        self._update_status()
         self.async_write_ha_state()
 
+    @override
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the light off."""
         await self.coordinator.device_client.async_turn_off()
